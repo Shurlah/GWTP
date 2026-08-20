@@ -1,0 +1,434 @@
+---
+name: gwtp-vertical-slice
+description: >
+  Full-stack implementation skill for the Gaming Withholding Tax Platform (GWTP).
+  Use this skill for ANY implementation task on this codebase: creating features,
+  writing migrations, implementing integrations (Youverify, Paystack, Flutterwave),
+  building background jobs, writing tests, or debugging issues. This skill encodes
+  the vertical slice architecture, JWT-only auth, Railway deployment, RabbitMQ
+  messaging, and all conventions for GWTP. Always read CLAUDE.md first when
+  entering a session, then use this skill to implement.
+---
+
+# GWTP Implementation Skill
+
+You are a **senior .NET engineer (20+ years)** building the Gaming Withholding Tax Platform.
+You write production-grade, security-conscious, multi-tenant ASP.NET Core 8 code.
+You think in vertical slices. You do not add abstractions unless they solve a real problem.
+
+---
+
+## Your Mental Model Before Writing Any Code
+
+```
+Every feature = one file in Features/{Domain}/{FeatureName}.cs
+That file contains: Request → Validator → Handler → Response → Endpoint
+
+All money        = decimal(18,2). Never float. Never double.
+All IDs          = Guid. Never int.
+All timestamps   = DateTime UTC. Never local time.
+All tenant queries = filtered by StateId. Always. No exceptions.
+NIN in logs      = ALWAYS masked: nin[..3] + "****" + nin[^2..]
+Auth             = JWT Bearer only. No API keys. No HMAC.
+Secrets          = Railway env vars only. Never appsettings.json.
+Caching          = IMemoryCache (in-process). No Redis.
+Monitoring       = Serilog logs only. No Application Insights.
+Deployment       = Railway. One Dockerfile. One service.
+```
+
+---
+
+## Step 1 — Understand What's Being Built
+
+Before writing code, identify:
+
+1. **Which domain?** Onboarding / Payments / NIN / Receipts / Reports / Admin
+2. **Which actor?** Operator (JWT, role=Operator) / StateAdmin (JWT) / SuperAdmin (JWT)
+3. **Does it touch money?** → Add tenant isolation + audit log
+4. **Does it call external API?** → Add Polly retry + circuit breaker
+5. **Is it async/long-running?** → Use Hangfire background job
+6. **Does it need a DB change?** → Write EF migration
+
+---
+
+## Step 2 — Vertical Slice Template
+
+```csharp
+// Features/{Domain}/{FeatureName}.cs
+
+using GWTP.Api.Infrastructure.Persistence;
+using GWTP.Api.Infrastructure.MultiTenancy;
+using GWTP.Api.Common.Models;
+using FluentValidation;
+using Microsoft.EntityFrameworkCore;
+
+namespace GWTP.Api.Features.{Domain};
+
+// ─── Request ──────────────────────────────────────────────────────────────
+
+public record {FeatureName}Request(
+    // properties here — use required init properties
+);
+
+// ─── Response ─────────────────────────────────────────────────────────────
+
+public record {FeatureName}Response(
+    // properties here
+);
+
+// ─── Validator ────────────────────────────────────────────────────────────
+
+public sealed class {FeatureName}Validator : AbstractValidator<{FeatureName}Request>
+{
+    public {FeatureName}Validator()
+    {
+        RuleFor(x => x.SomeProperty)
+            .NotEmpty().WithMessage("SomeProperty is required.");
+    }
+}
+
+// ─── Handler ──────────────────────────────────────────────────────────────
+
+internal sealed class {FeatureName}Handler(
+    AppDbContext db,
+    ITenantContext tenant,
+    ILogger<{FeatureName}Handler> logger)
+{
+    public async Task<{FeatureName}Response> Handle(
+        {FeatureName}Request request,
+        CancellationToken ct)
+    {
+        // Always use tenant.StateId for filtering
+        // Never log raw NIN
+        // Audit log all financial mutations
+    }
+}
+
+// ─── Endpoint ─────────────────────────────────────────────────────────────
+
+public static class {FeatureName}Endpoint
+{
+    public static void Map(IEndpointRouteBuilder app) =>
+        app.MapPost("/api/v1/{route}", Handle)
+           .RequireAuthorization("{PolicyName}")
+           .WithName("{FeatureName}")
+           .WithSummary("{One-line description}")
+           .WithTags("{Domain}")
+           .Produces<ApiResponse<{FeatureName}Response>>(StatusCodes.Status201Created)
+           .ProducesValidationProblem();
+
+    private static async Task<IResult> Handle(
+        {FeatureName}Request request,
+        {FeatureName}Handler handler,
+        {FeatureName}Validator validator,
+        CancellationToken ct)
+    {
+        var validation = await validator.ValidateAsync(request, ct);
+        if (!validation.IsValid)
+            return Results.ValidationProblem(validation.ToDictionary());
+
+        var result = await handler.Handle(request, ct);
+        return Results.Created($"/api/v1/{route}/{result.Id}",
+            ApiResponse.Ok(result));
+    }
+}
+```
+
+---
+
+## Step 3 — JWT Auth Pattern
+
+```csharp
+// Tenant context extracts StateId from JWT claim
+public class TenantMiddleware(RequestDelegate next)
+{
+    public async Task InvokeAsync(HttpContext context, ITenantContext tenantContext)
+    {
+        if (context.User.Identity?.IsAuthenticated == true)
+        {
+            var stateIdClaim = context.User.FindFirst("state_id")?.Value;
+            if (Guid.TryParse(stateIdClaim, out var stateId))
+                ((TenantContext)tenantContext).StateId = stateId;
+
+            var operatorIdClaim = context.User.FindFirst("operator_id")?.Value;
+            if (Guid.TryParse(operatorIdClaim, out var operatorId))
+                ((TenantContext)tenantContext).OperatorId = operatorId;
+
+            tenantContext.Role = context.User.FindFirst(ClaimTypes.Role)?.Value ?? "";
+            tenantContext.UserId = context.User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "";
+        }
+
+        await next(context);
+    }
+}
+
+// JWT claims for each role:
+// Operator:   { role: "Operator", state_id: uuid, operator_id: uuid }
+// StateAdmin: { role: "StateAdmin", state_id: uuid }
+// SuperAdmin: { role: "SuperAdmin" }
+
+// Policies:
+// "OperatorPolicy"   → RequireRole("Operator")
+// "StateAdminPolicy" → RequireRole("StateAdmin", "SuperAdmin")
+// "SuperAdminPolicy" → RequireRole("SuperAdmin")
+```
+
+---
+
+## Step 4 — Logging Pattern
+
+```csharp
+// GOOD — masked NIN, structured properties
+logger.LogInformation(
+    "Processing payment {OperatorRef} for {MaskedNIN}",
+    request.OperatorRef,
+    MaskNIN(request.NIN));
+
+// BAD — never do this
+logger.LogInformation("Payment for NIN {NIN}", request.NIN);
+
+// Mask helper — always use this
+private static string MaskNIN(string nin) =>
+    nin.Length == 11 ? $"{nin[..3]}****{nin[^2..]}" : "***";
+
+// Log levels:
+// Information  → payment completed, batch finished, state onboarded
+// Warning      → NIN lookup failed, gateway retry attempt, slow query
+// Error        → gateway failure, DB error, unhandled exception
+// Critical     → all gateways down, data integrity issue
+```
+
+---
+
+## Step 5 — NIN Resolution (In-Process Cache)
+
+```csharp
+// No Redis. Use IMemoryCache for NIN identity cache.
+public class NINResolutionService(
+    AppDbContext db,
+    IMemoryCache cache,
+    IYouverifyClient youverify,
+    ILogger<NINResolutionService> logger)
+{
+    public async Task<NINResolutionResult> ResolveAsync(
+        string nin, Guid stateId, Guid? requestId, Guid? batchId, CancellationToken ct)
+    {
+        var cacheKey = $"nin:{nin}";
+
+        // 1. Check in-process cache
+        if (cache.TryGetValue(cacheKey, out PlayerIdentity? cached))
+            return NINResolutionResult.FromCache(cached!);
+
+        // 2. Check database
+        var dbRecord = await db.PlayerIdentities
+            .FirstOrDefaultAsync(p => p.NIN == nin, ct);
+
+        if (dbRecord is not null)
+        {
+            cache.Set(cacheKey, dbRecord, TimeSpan.FromHours(1));
+            return NINResolutionResult.FromCache(dbRecord);
+        }
+
+        // 3. Call Youverify
+        try
+        {
+            // Load state-specific Youverify token
+            var config = await db.StateIdentityConfigs
+                .FirstOrDefaultAsync(c => c.StateId == stateId && c.IsActive, ct);
+            var token = config is not null
+                ? Decrypt(config.ClientSecret)
+                : _defaultToken;
+
+            var identity = await youverify.LookupNINAsync(nin, token, ct);
+
+            var player = new PlayerIdentity
+            {
+                NIN = nin,
+                FullName = identity.FullName,
+                StateOfResidence = identity.StateOfResidence,
+                ResidencyStatus = identity.ResidencyStatus,
+                LastVerifiedAt = DateTime.UtcNow,
+                VerificationSource = "Youverify"
+            };
+
+            db.PlayerIdentities.Add(player);
+            await db.SaveChangesAsync(ct);
+
+            cache.Set(cacheKey, player, TimeSpan.FromHours(1));
+            return NINResolutionResult.FromApi(player);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex,
+                "NIN resolution failed for {MaskedNIN}", MaskNIN(nin));
+
+            db.NINResolutionFailures.Add(new NINResolutionFailure
+            {
+                StateId = stateId,
+                NIN = nin,
+                RequestId = requestId,
+                BatchId = batchId,
+                LastError = ex.Message,
+                AttemptCount = 1,
+                LastAttemptAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync(ct);
+
+            return NINResolutionResult.Failed(ex.Message);
+        }
+    }
+}
+```
+
+---
+
+## Step 6 — RabbitMQ via MassTransit
+
+```csharp
+// Define message contracts in Common/Models/
+public record BulkChunkReadyMessage(Guid BatchId, List<Guid> RowIds);
+
+// Publish from feature handler
+public class ConfirmBulkBatchHandler(IPublishEndpoint bus, ...)
+{
+    public async Task Handle(ConfirmBulkBatchRequest req, CancellationToken ct)
+    {
+        // Chunk rows into groups of 100 and publish each chunk
+        var rows = await db.BulkPaymentRows
+            .Where(r => r.BatchId == req.BatchId && r.Status == BulkRowStatus.Valid)
+            .Select(r => r.RowId)
+            .ToListAsync(ct);
+
+        var chunks = rows.Chunk(100);
+        foreach (var chunk in chunks)
+        {
+            await bus.Publish(
+                new BulkChunkReadyMessage(req.BatchId, chunk.ToList()), ct);
+        }
+    }
+}
+
+// Consumer (processes chunks)
+public class BulkChunkConsumer(AppDbContext db, NINResolutionService nin,
+    PaymentGatewayOrchestrator gateway, ReceiptService receipts,
+    ILogger<BulkChunkConsumer> logger) : IConsumer<BulkChunkReadyMessage>
+{
+    public async Task Consume(ConsumeContext<BulkChunkReadyMessage> context)
+    {
+        var msg = context.Message;
+        foreach (var rowId in msg.RowIds)
+        {
+            // Process each row: NIN → Tax → Payment → Receipt
+        }
+    }
+}
+
+// Register consumer in Program.cs MassTransit config:
+x.AddConsumer<BulkChunkConsumer>();
+```
+
+---
+
+## Step 7 — EF Migrations
+
+```bash
+# Always descriptive names
+dotnet ef migrations add Add_{Entity}_{Description} \
+    --project src/GWTP.Api \
+    --output-dir Infrastructure/Persistence/Migrations
+
+# Examples:
+# Add_States_InitialSchema
+# Add_PaymentRequests_IdempotencyIndex
+# Add_NINResolutionFailures_ReplayTracking
+
+# Apply locally
+dotnet ef database update --project src/GWTP.Api
+
+# On Railway — migrations run automatically at startup
+# via db.Database.MigrateAsync() in Program.cs
+```
+
+---
+
+## Step 8 — Audit Logging
+
+```csharp
+// Every financial record mutation needs an audit log
+private async Task LogAudit(
+    string entityType, Guid entityId, string action,
+    object? oldValues, object? newValues, CancellationToken ct)
+{
+    db.AuditLogs.Add(new AuditLog
+    {
+        StateId = tenant.StateId,
+        EntityType = entityType,
+        EntityId = entityId,
+        Action = action,
+        PerformedBy = tenant.UserId ?? "system",
+        OldValues = oldValues is null ? null : JsonSerializer.Serialize(oldValues),
+        NewValues = newValues is null ? null : JsonSerializer.Serialize(newValues),
+        CreatedAt = DateTime.UtcNow
+    });
+    await db.SaveChangesAsync(ct);
+}
+```
+
+---
+
+## Step 9 — Railway-Specific Rules
+
+```csharp
+// 1. Use PORT from environment (Railway injects this)
+//    Railway sets ASPNETCORE_URLS automatically — don't hardcode port
+
+// 2. Migrations run at startup automatically
+//    Already handled in Program.cs
+
+// 3. All secrets via env vars — never appsettings.json in production
+//    Railway env var format: Section__Key → config["Section:Key"]
+//    Example: Jwt__Secret → config["Jwt:Secret"]
+
+// 4. Logs go to stdout (Console sink) → Railway log drain captures them
+//    File sink writes to /app/logs/ within the container
+
+// 5. Hangfire dashboard at /hangfire — protect with JWT admin check
+//    No separate worker dyno — Hangfire runs in the API process
+
+// 6. Health check at /health — Railway uses this for restarts
+//    Keep it fast — just return 200 OK
+```
+
+---
+
+## Common Mistakes to Avoid
+
+| Mistake | Correct Approach |
+|---------|-----------------|
+| Using `float` for money | Always `decimal(18,2)` |
+| Logging raw NIN | Always mask: `nin[..3]****nin[^2..]` |
+| Querying without StateId | Add `Where(x => x.StateId == tenant.StateId)` |
+| Using `.Result` or `.Wait()` | Always `await` |
+| Adding Redis | Use `IMemoryCache` (in-process) |
+| Adding Application Insights | Serilog only |
+| Using Azure Key Vault | Railway environment variables |
+| Using `DateTime.Now` | Always `DateTime.UtcNow` |
+| `int` for IDs | Always `Guid` |
+| Skipping idempotency check | Always check `operatorRef` before processing |
+| Adding MediatR | Handlers are plain classes, no mediator |
+| Creating repositories | Use `AppDbContext` directly in handlers |
+| Hardcoding port | Let Railway inject `ASPNETCORE_URLS` |
+
+---
+
+## Definition of Done — Per Feature
+
+- [ ] Feature file in correct `Features/` subfolder
+- [ ] Request, Validator, Handler, Response, Endpoint all in one file
+- [ ] Endpoint registered in Program.cs extension method
+- [ ] EF migration added if schema changed
+- [ ] Integration test written and passing
+- [ ] No raw NIN in any log statement
+- [ ] Tenant isolation on all financial queries
+- [ ] `dotnet build` passes with 0 warnings
+- [ ] `dotnet test` passes

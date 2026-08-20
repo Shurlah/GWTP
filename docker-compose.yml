@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: gwtp
+      POSTGRES_USER: gwtp
+      POSTGRES_PASSWORD: gwtp_dev_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: gwtp
+      RABBITMQ_DEFAULT_PASS: gwtp_dev_pass
+
+volumes:
+  pgdata:

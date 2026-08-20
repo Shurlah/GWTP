@@ -1,0 +1,22 @@
+## .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+logs/
+
+## Secrets — never commit
+appsettings.Production.json
+*.pfx
+*.p12
+
+## JetBrains
+.idea/
+
+## VS Code
+.vscode/
+
+## OS
+.DS_Store
+Thumbs.db

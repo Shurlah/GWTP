@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/GWTP.Api/GWTP.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/GWTP.Tests/GWTP.Tests.csproj" />
+  </Folder>
+</Solution>
